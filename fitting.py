@@ -14,7 +14,7 @@ Likelihood
     from n_thompson Thompson samples per particle (action_log_probs).
 
 Metropolis-Hastings
-    As the likelihood is only estimated, the estimate for the current θ is kept and never recomputed (pseudo-marginal MH, Andrieu & Roberts 2009).
+    As the likelihood is only estimated, after burn-in the estimate for the current θ is kept and never recomputed (pseudo-marginal MH, Andrieu & Roberts 2009).
     The chain then targets the exact posterior over θ whatever the noise in the estimate, but noise slows mixing:
     the standard deviation of the log-likelihood estimate (log_likelihood_sd) should be below ~1.5.
     The noise has two sources: the Thompson samples from which P_IO(a_t | z_t) is estimated (reduced by n_thompson), which matter most on trials
@@ -24,6 +24,15 @@ Metropolis-Hastings
     Parameters are sampled on an unconstrained scale (log or logit), with Normal priors on that scale.
     The random walk proposal is adapted during burn-in (shape to the covariance of the burn-in samples, scale to an acceptance rate of ~0.15),
     and fixed afterwards.
+
+    During burn-in only, the estimate for the current θ is also redrawn every so often. Otherwise a chain that holds an estimate that happens to be high
+    (most likely where the noise is large, e.g. at a low lapse rate) rejects nearly all proposals, which shrinks the proposal scale, which traps it near its starting point.
+    Burn-in samples are discarded, so this does not change the distribution that the chain targets afterwards. See stuck_chains for detecting trapped chains.
+
+Model comparison
+    Models are compared by their marginal likelihood p(a_{1:T} | o, r, M) = ∫ p(a_{1:T} | o, r, θ, M) p(θ | M) dθ, which penalises flexibility by averaging over the prior.
+    It is estimated by importance sampling with a proposal fitted to the posterior samples (log_evidence). As the likelihood estimates are unbiased, so is this estimate.
+    The log-likelihoods stored in a chain are not suitable: pseudo-marginal chains stay longer on estimates that happen to be high, which biases them upwards.
 """
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor
@@ -31,6 +40,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.special import expit, logit, logsumexp
+from scipy.stats import multivariate_t, norm
 
 import utils_sample
 from subject import Subject, IdealObsParams
@@ -44,6 +54,9 @@ TRANSFORMS = {
 }
 
 HYP_GROUPS = ("hyp_context", "hyp_obs", "hyp_rew")
+
+# Free parameters that set the pseudo-counts of a Beta-Bernoulli reward prior, through its mean and concentration
+REWARD_PRIOR_PARAMS = ("hyp_rew.mean", "hyp_rew.concentration")
 
 
 @dataclass
@@ -74,7 +87,9 @@ class FreeParam():
 
     name:           "lapse", or "<group>.<key>" for the hyperparameter key of the group hyp_context, hyp_obs or hyp_rew (e.g. "hyp_context.gamma").
                     An array hyperparameter (e.g. "hyp_rew.alpha0" of ConjugateBernoulli) is set to the same value in all entries, which ties them.
-    transform:      "log" for positive hyperparameters, "logit" for hyperparameters in (0, 1)
+                    Or, together, "hyp_rew.mean" and "hyp_rew.concentration" for the mean μ and concentration κ of a Beta-Bernoulli reward prior, instead of
+                    its pseudo-counts: alpha0 = μκ and beta0 = (1 - μ)κ. κ sets how far a single outcome moves the agent's estimates, a fraction 1 / (κ + 1) of the way.
+    transform:     "log" for positive hyperparameters, "logit" for hyperparameters in (0, 1)
     prior_loc:      mean of the Normal prior, on the unconstrained scale
     prior_scale:    standard deviation of the Normal prior, on the unconstrained scale
     """
@@ -98,12 +113,18 @@ class FitModel():
         """
         for param in free_params:
             assert param.transform in TRANSFORMS, f"transform of {param.name} must be one of {list(TRANSFORMS)}"
-            if param.name != "lapse":
+            if param.name != "lapse" and param.name not in REWARD_PRIOR_PARAMS:
                 group, _, key = param.name.partition(".")
                 assert group in HYP_GROUPS, f"{param.name} must be 'lapse' or of the form '<group>.<key>', with group one of {HYP_GROUPS}"
                 assert key in base_params[group], f"{key} is not a hyperparameter in {group} of base_params"
-        assert len({param.name for param in free_params}) == len(free_params), "free parameters must be unique"
+        names = {param.name for param in free_params}
+        assert len(names) == len(free_params), "free parameters must be unique"
         assert 0.0 <= lapse < 1.0, "lapse must be in [0, 1)"
+
+        if names.intersection(REWARD_PRIOR_PARAMS):
+            assert names.issuperset(REWARD_PRIOR_PARAMS), f"{REWARD_PRIOR_PARAMS} must be free together"
+            assert not names.intersection(("hyp_rew.alpha0", "hyp_rew.beta0")), "the reward prior is set either by its mean and concentration, or by its pseudo-counts"
+            assert "alpha0" in base_params["hyp_rew"] and "beta0" in base_params["hyp_rew"], "the mean and concentration need a reward model with pseudo-counts alpha0 and beta0"
 
         self.base_params = base_params
         self.free_params = list(free_params)
@@ -142,15 +163,24 @@ class FitModel():
         """
         params = {**self.base_params, **{group: dict(self.base_params[group]) for group in HYP_GROUPS}} # copies, so base_params is not modified
         lapse = self.lapse
+        reward_prior = {}
 
         for param, value in zip(self.free_params, self.to_natural(theta)):
             if param.name == "lapse":
                 lapse = float(value)
                 continue
+            if param.name in REWARD_PRIOR_PARAMS:
+                reward_prior[param.name] = float(value)
+                continue
             group, _, key = param.name.partition(".")
             base = self.base_params[group][key]
             # The models expect numpy arrays for array hyperparameters, and Python floats for the others
             params[group][key] = np.full_like(base, value, dtype=float) if isinstance(base, np.ndarray) else float(value)
+
+        if reward_prior:
+            mean, concentration = reward_prior["hyp_rew.mean"], reward_prior["hyp_rew.concentration"]
+            params["hyp_rew"]["alpha0"] = np.full_like(self.base_params["hyp_rew"]["alpha0"], mean * concentration, dtype=float)
+            params["hyp_rew"]["beta0"] = np.full_like(self.base_params["hyp_rew"]["beta0"], (1.0 - mean) * concentration, dtype=float)
 
         return params, lapse
 
@@ -201,7 +231,7 @@ class LapsingSubject(Subject):
         return (1.0 - self.lapse) * np.asarray(self.subject.p_action) + self.lapse / self.n_actions
 
 
-def simulate(
+def simulate_history(
     model: "FitModel",
     theta: np.ndarray,
     env: ExperimentalEnv,
@@ -209,9 +239,9 @@ def simulate(
     N: int,
     seed: int | None = None,
     backend: str = "cpp"
-    ) -> Dataset:
+    ) -> CombinedHistory:
     """
-    Dataset of a participant simulated from the model at θ, including lapses, e.g. for parameter recovery.
+    History of a session simulated from the model at θ, including lapses. Its action probabilities also include the lapses.
 
     :param list schedule: blocks of trials, run in order, each of the form (n_trials, c_o, c_r), see experiment.run_replicate
     :param int N: number of particles of the simulated participant's ideal observer
@@ -230,7 +260,52 @@ def simulate(
     for n_trials, c_o, c_r in schedule:
         env.repeat_trials(subject, experiment_history=exp_history, subject_history=sub_history, N=n_trials, c_o=c_o, c_r=c_r)
 
-    return Dataset.from_history(CombinedHistory(experiment_history=exp_history, subject_history=sub_history))
+    return CombinedHistory(experiment_history=exp_history, subject_history=sub_history)
+
+
+def simulate(
+    model: "FitModel",
+    theta: np.ndarray,
+    env: ExperimentalEnv,
+    schedule: list[tuple[int, int, int]],
+    N: int,
+    seed: int | None = None,
+    backend: str = "cpp"
+    ) -> Dataset:
+    """
+    Dataset of a participant simulated from the model at θ, including lapses, e.g. for parameter recovery. See simulate_history.
+    """
+    return Dataset.from_history(simulate_history(model, theta, env, schedule, N, seed, backend))
+
+
+def simulate_histories(
+    model: "FitModel",
+    thetas: np.ndarray,
+    env: ExperimentalEnv,
+    schedule: list[tuple[int, int, int]],
+    N: int,
+    n_workers: int,
+    seed: int | None = None,
+    backend: str = "cpp"
+    ) -> list[CombinedHistory]:
+    """
+    Simulate one session per θ in parallel, with one session per worker process at a time, e.g. to compare the behaviour of agents across hyperparameters.
+
+    :param np.ndarray thetas: θ of each session [n_sessions, d], on the unconstrained scale
+    :param int n_workers: number of worker processes
+    :param int seed: if given, session i is seeded with seed + i (reproducible), otherwise each session is randomly seeded
+    :return list[CombinedHistory]: histories in the order of thetas
+    """
+    assert 1 <= n_workers <= mp.cpu_count(), "Number of workers is limited to the number of hardware threads"
+    if backend == "cpp" and CPP_BACKEND_ERROR is not None: # fail before starting the workers
+        raise RuntimeError(CPP_BACKEND_ERROR)
+
+    seeds = [None if seed is None else seed + i for i in range(len(thetas))]
+
+    # 'spawn' rather than 'fork', as forking a multithreaded process (e.g. a notebook kernel) can deadlock
+    with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("spawn")) as pool:
+        futures = [pool.submit(simulate_history, model, theta, env, schedule, N, s, backend) for theta, s in zip(thetas, seeds)]
+        return [f.result() for f in futures]
 
 
 # ----------------------------------------
@@ -335,6 +410,7 @@ def run_chain(
     init_step: float = 0.1,
     target_accept: float = 0.15,
     adapt_every: int = 100,
+    refresh_every: int = 25,
     print_every: int = 0,
     ) -> Chain:
     """
@@ -349,7 +425,8 @@ def run_chain(
     :param int seed: seed for the proposals and for the ideal observer (utils_sample.rng). If None, they are seeded from fresh OS entropy.
     :param float init_step: standard deviation of the initial proposal, in each dimension of θ
     :param float target_accept: acceptance rate the proposal scale is adapted to (optimal values are ~0.1-0.2 for noisy likelihoods)
-    :param int adapt_every: number of iterations between updates of the proposal shape during burn-in
+    :param int adapt_every: number of iterations between updates of the proposal shape during burn-in. The shape is not updated in the last adapt_every iterations, which leave the scale to adapt to the final shape.
+    :param int refresh_every: number of iterations between redraws of the likelihood estimate of the current θ during burn-in, see the module docstring
     :param int print_every: if > 0, print progress every print_every iterations
     """
     # Independent random streams for the proposals and the ideal observer
@@ -373,11 +450,15 @@ def run_chain(
     accepted = np.zeros(n_total, dtype=bool)
 
     for it in range(n_total):
+        # During burn-in only, so that a chain cannot be trapped by an estimate that happens to be high
+        if 0 < it < n_burnin and it % refresh_every == 0:
+            ll = log_likelihood(model, theta, data, N, n_thompson, n_runs, backend)
+
         prop = rng.multivariate_normal(theta, np.exp(2 * log_scale) * shape)
         lp_prop = model.log_prior(prop)
         ll_prop = log_likelihood(model, prop, data, N, n_thompson, n_runs, backend)
 
-        # Pseudo-marginal acceptance: ll of the current θ is the stored estimate, never recomputed
+        # Pseudo-marginal acceptance: after burn-in, ll of the current θ is the stored estimate, never recomputed
         log_ratio = (ll_prop + lp_prop) - (ll + lp)
         if np.log(rng.random()) < log_ratio:
             theta, lp, ll = prop, lp_prop, ll_prop
@@ -393,9 +474,10 @@ def run_chain(
             log_scale += (accept_prob - target_accept) / (it + 1) ** 0.6
 
             # Shape: covariance of the second half of burn-in so far, once it has enough distinct samples,
-            # with the scale reset to the optimal scaling 2.38 / sqrt(d) of a Gaussian target (Roberts & Rosenthal 2001)
+            # with the scale reset to the optimal scaling 2.38 / sqrt(d) of a Gaussian target (Roberts & Rosenthal 2001).
+            # Not in the last adapt_every iterations, so that the scale keeps what it learns about the final shape.
             window = slice((it + 1) // 2, it + 1)
-            if (it + 1) % adapt_every == 0 and accepted[window].sum() > 2 * d:
+            if (it + 1) % adapt_every == 0 and it + 1 <= n_burnin - adapt_every and accepted[window].sum() > 2 * d:
                 shape = np.atleast_2d(np.cov(thetas[window].T)) + 1e-8 * np.eye(d)
                 log_scale = np.log(2.38 / np.sqrt(d))
 
@@ -451,6 +533,17 @@ def run_chains(
             for theta0, s in zip(theta0s, seeds)
             ]
         return [f.result() for f in futures]
+
+
+def stuck_chains(chains: list[Chain], min_accept: float = 0.05, min_relative_step: float = 0.1) -> list[int]:
+    """
+    Indices of chains that are likely trapped, which barely move and so inflate R-hat and deflate ESS by themselves.
+
+    :param float min_accept: chains with a lower acceptance rate after burn-in are flagged
+    :param float min_relative_step: chains whose proposal standard deviation is smaller than this fraction of the median across chains are flagged
+    """
+    steps = np.array([np.sqrt(np.diag(chain.proposal_cov)).mean() for chain in chains])
+    return [i for i, chain in enumerate(chains) if chain.accept_rate < min_accept or steps[i] < min_relative_step * np.median(steps)]
 
 
 def split_chains(chains: list[Chain]) -> np.ndarray:
@@ -509,3 +602,154 @@ def ess(chains: list[Chain]) -> dict[str, float]:
         result[name] = float(m * n / max(tau, 1.0 / np.log10(m * n)))
 
     return result
+
+
+# ----------------------------------------
+#   Model comparison
+# ----------------------------------------
+
+@dataclass
+class Evidence():
+    """
+    Estimate of the log marginal likelihood of a participant's choices under a model
+    """
+    log_z : float # estimate of log p(a_{1:T} | o, r, M)
+    se    : float # standard error of the estimate (delta method), itself unreliable if ess is small
+    ess   : float # effective sample size of the importance weights, out of the number of samples
+
+
+def log_likelihoods(model: FitModel, thetas: np.ndarray, data: Dataset, N: int, n_thompson: int, n_runs: int, backend: str, seed) -> np.ndarray:
+    """
+    Log-likelihood estimate at each θ [len(thetas)]. Always reseeded, as run_chain, because it runs in worker processes.
+    """
+    utils_sample.seed(seed)
+    return np.array([log_likelihood(model, theta, data, N, n_thompson, n_runs, backend) for theta in thetas])
+
+
+def log_evidence(
+    model: FitModel,
+    chains: list[Chain],
+    data: Dataset,
+    N: int,
+    n_workers: int,
+    n_thompson: int = 10,
+    n_runs: int = 1,
+    n_samples: int = 2000,
+    df: float = 5.0,
+    backend: str = "cpp",
+    seed: int | None = None,
+    ) -> Evidence:
+    """
+    Estimate the log marginal likelihood of the data under the model, by importance sampling on the unconstrained scale, see the module docstring.
+    The proposal is a multivariate Student-t with the mean and covariance of the posterior samples as its location and shape.
+    Its tails are heavier than those of the Normal prior, and it is wider than the posterior, which keeps the importance weights bounded.
+
+    :param list[Chain] chains: chains of the model fitted to the same data
+    :param int n_samples: number of importance samples. The effective sample size of the result should be a sizeable fraction of it.
+    :param float df: degrees of freedom of the proposal
+    :param int seed: seed for the importance samples and the ideal observers. If None, they are seeded from fresh OS entropy.
+    """
+    assert 1 <= n_workers <= mp.cpu_count(), "Number of workers is limited to the number of hardware threads"
+    if backend == "cpp" and CPP_BACKEND_ERROR is not None: # fail before starting the workers
+        raise RuntimeError(CPP_BACKEND_ERROR)
+
+    proposal_seed, *worker_seeds = np.random.SeedSequence(seed).spawn(n_workers + 1)
+
+    samples = np.concatenate([chain.theta for chain in chains])
+    proposal = multivariate_t(loc=samples.mean(axis=0), shape=np.atleast_2d(np.cov(samples.T)), df=df, seed=np.random.default_rng(proposal_seed))
+    thetas = proposal.rvs(n_samples).reshape(n_samples, model.d)
+
+    # 'spawn' rather than 'fork', as forking a multithreaded process (e.g. a notebook kernel) can deadlock
+    with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("spawn")) as pool:
+        futures = [
+            pool.submit(log_likelihoods, model, batch, data, N, n_thompson, n_runs, backend, s)
+            for batch, s in zip(np.array_split(thetas, n_workers), worker_seeds)
+            ]
+        ll = np.concatenate([f.result() for f in futures])
+
+    # The normalised prior, unlike FitModel.log_prior, as its constant is part of the marginal likelihood
+    log_weights = ll + norm.logpdf(thetas, model.prior_loc, model.prior_scale).sum(axis=1) - proposal.logpdf(thetas)
+    weights = np.exp(log_weights - log_weights.max())
+
+    return Evidence(
+        log_z=float(logsumexp(log_weights) - np.log(n_samples)),
+        se=float(weights.std(ddof=1) / weights.mean() / np.sqrt(n_samples)),
+        ess=float(weights.sum() ** 2 / np.sum(weights**2)),
+    )
+
+
+# ----------------------------------------
+#   Predictions
+# ----------------------------------------
+
+def run_action_log_probs(
+    agent_params: IdealObsParams,
+    lapse: float,
+    data: Dataset,
+    N: int,
+    n_thompson: int = 10,
+    n_actions: int = 4,
+    backend: str = "cpp"
+    ) -> np.ndarray:
+    """
+    Log probability of each action on each trial, including lapses [T, n_actions], along one run of the ideal observer that processes the participant's
+    observations, actions and rewards. As run_log_likelihood, which only keeps the probabilities of the participant's choices.
+    """
+    subject = make_subject(agent_params, N, backend)
+
+    with np.errstate(divide='ignore'): # with lapse 0, the lapse term has log probability -inf
+        log_keep, log_lapse = np.log1p(-lapse), np.log(lapse / n_actions)
+
+    log_probs = np.zeros((len(data), n_actions))
+    for t, (o_t, a_t, r_t) in enumerate(zip(data.observations, data.actions, data.rewards)):
+        subject.before_action(o_t)
+
+        # p(a) = (1 - ε) P_IO(a) + ε / n_actions
+        log_probs[t] = np.logaddexp(log_keep + subject.action_log_probs(n_thompson), log_lapse)
+
+        subject.after_action(o_t, int(a_t), float(r_t))
+
+    return log_probs
+
+
+def action_log_probs_batch(model: FitModel, thetas: np.ndarray, data: Dataset, N: int, n_thompson: int, backend: str, seed) -> np.ndarray:
+    """
+    Log action probabilities of one run of the ideal observer at each θ [len(thetas), T, n_actions]. Always reseeded, as run_chain, because it runs in worker processes.
+    """
+    utils_sample.seed(seed)
+    # Filled in place, so that an empty batch (more workers than runs) still has 3 dimensions
+    log_probs = np.zeros((len(thetas), len(data), model.n_actions))
+    for k, theta in enumerate(thetas):
+        log_probs[k] = run_action_log_probs(*model.agent_params(theta), data, N, n_thompson, model.n_actions, backend)
+    return log_probs
+
+
+def predicted_action_log_probs(
+    model: FitModel,
+    thetas: np.ndarray,
+    data: Dataset,
+    N: int,
+    n_workers: int,
+    n_thompson: int = 10,
+    backend: str = "cpp",
+    seed: int | None = None,
+    ) -> np.ndarray:
+    """
+    Log action probabilities on each trial of the participant's session, from one run of the ideal observer per θ, in parallel, e.g. to predict held-out choices.
+
+    :param np.ndarray thetas: [n_runs, d] on the unconstrained scale (repeat a θ for several runs)
+    :param int n_workers: number of worker processes
+    :param int seed: seed for the ideal observers. If None, they are seeded from fresh OS entropy.
+    :return np.ndarray: [n_runs, T, n_actions], including lapses
+    """
+    assert 1 <= n_workers <= mp.cpu_count(), "Number of workers is limited to the number of hardware threads"
+    if backend == "cpp" and CPP_BACKEND_ERROR is not None: # fail before starting the workers
+        raise RuntimeError(CPP_BACKEND_ERROR)
+
+    # 'spawn' rather than 'fork', as forking a multithreaded process (e.g. a notebook kernel) can deadlock
+    with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("spawn")) as pool:
+        futures = [
+            pool.submit(action_log_probs_batch, model, batch, data, N, n_thompson, backend, s)
+            for batch, s in zip(np.array_split(thetas, n_workers), np.random.SeedSequence(seed).spawn(n_workers))
+            ]
+        return np.concatenate([f.result() for f in futures])
